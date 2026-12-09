@@ -93,19 +93,20 @@ without a unit (`"60"`) is rejected. `poll_interval` is the same setting as `pol
 
 ### Common fields
 
-| Field                   | Type               | Default | Description                                                                                                          |
-| ----------------------- | ------------------ | ------- | -------------------------------------------------------------------------------------------------------------------- |
-| `pretty_name`           | string             | -       | Display name                                                                                                         |
-| `chain_logo`            | string             | -       | Optional logo URL for the dashboard                                                                                  |
-| `chain_type`            | `"bft"` or `"tm2"` | -       | Cosmos SDK/CometBFT, or Gnoland/TM2                                                                                  |
-| `rpc_urls`              | array              | -       | At least one. Each is `{ url = "...", alert_if_down = true }`                                                        |
-| `api_urls`              | array              | -       | **Required for `bft`**, ignored for `tm2`. Same shape as `rpc_urls`                                                  |
-| `poll_interval`         | duration           | `"6s"`  | How often to poll for new blocks. Older name `poll_interval_ms` (bare number = ms) still works                       |
-| `range_chunk_size`      | integer            | `25`    | Concurrent commit requests while catching up. Lower for rate-limited RPCs                                            |
-| `max_blocks_per_poll`   | integer            | `100`   | Max blocks fetched and stored per poll                                                                               |
-| `health_check_interval` | duration           | `"1m"`  | Time between endpoint health checks                                                                                  |
-| `allow_block_gaps`      | boolean            | `false` | **Experimental.** Skip a permanently unfetchable height instead of retrying forever. Enable only until it is skipped |
-| `alert_config`          | table              | -       | See below                                                                                                            |
+| Field                   | Type               | Default | Description                                                                                                                                                                                              |
+| ----------------------- | ------------------ | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pretty_name`           | string             | -       | Display name                                                                                                                                                                                             |
+| `chain_logo`            | string             | -       | Optional logo URL for the dashboard                                                                                                                                                                      |
+| `chain_type`            | `"bft"` or `"tm2"` | -       | Cosmos SDK/CometBFT, or Gnoland/TM2                                                                                                                                                                      |
+| `rpc_urls`              | array              | -       | At least one. Each is `{ url = "...", alert_if_down = true }`                                                                                                                                            |
+| `api_urls`              | array              | -       | **Required for `bft`**, ignored for `tm2`. Same shape as `rpc_urls`                                                                                                                                      |
+| `poll_interval`         | duration           | `"6s"`  | How often to poll for new blocks. Older name `poll_interval_ms` (bare number = ms) still works                                                                                                           |
+| `range_chunk_size`      | integer            | `25`    | Concurrent commit requests while catching up. Lower for rate-limited RPCs                                                                                                                                |
+| `max_blocks_per_poll`   | integer            | `100`   | Max blocks fetched and stored per poll                                                                                                                                                                   |
+| `health_check_interval` | duration           | `"1m"`  | Time between endpoint health checks                                                                                                                                                                      |
+| `allow_block_gaps`      | boolean            | `false` | **Experimental.** Skip a permanently unfetchable height instead of retrying forever. Enable only until it is skipped                                                                                     |
+| `store_signatures`      | boolean            | `false` | Persist each block's raw validator signature. Off by default: alerting and stats don't use it, and post-quantum signatures (ML-DSA, ~3.3 KB) would bloat the database. Not backfilled when enabled later |
+| `alert_config`          | table              | -       | See below                                                                                                                                                                                                |
 
 Trailing `/` on URLs is stripped. `alert_if_down = true` makes that endpoint raise
 `rpc_down`/`api_down` alerts when unhealthy.

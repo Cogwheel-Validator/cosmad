@@ -43,6 +43,14 @@ const ChainConfigBase = type({
   // and you'd rather not have that one height block all further ingestion. Defaults to false.
   // And also only enable it until you skip over the troublesome commit.
   "allowBlockGaps?": "boolean",
+  // Whether to persist each block's raw validator signature. Defaults to false: the signature
+  // is not needed for alerting or the signed/missed stats (those use `signed`), and it costs
+  // ~64 bytes per block with ed25519 but ~3.3 KB with post-quantum schemes such as ML-DSA.
+  // This still hasn't been implemented yet, but better to be ready up front for it.
+  // You decide whether to enable this feature.
+  // Blocks stored while this is false have a null signature; enabling it later is not
+  // backfilled.
+  "storeSignatures?": "boolean",
   alertConfig: AlertConfig,
 });
 

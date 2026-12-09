@@ -345,3 +345,27 @@ describe("commitToBlock - tm2, no active-set option, never calls the query", () 
     expect(block.signed).toBe(0);
   });
 });
+
+describe("commitToBlock - store_signatures", () => {
+  const run = (chain: ChainConfig) =>
+    commitToBlock(
+      bftCommit(VALCONS_HEX, 2),
+      chain,
+      VALCONS_HEX,
+      new Set(),
+      neverCalled(),
+      { value: undefined },
+      chainLog,
+    );
+
+  test("default: signature is not recorded", async () => {
+    const block = await run(bftChain());
+    expect(block.signed).toBe(1);
+    expect(block.signature).toBeUndefined();
+  });
+
+  test("storeSignatures = true: signature is recorded", async () => {
+    const block = await run({ ...bftChain(), storeSignatures: true });
+    expect(block.signature).toBeDefined();
+  });
+});

@@ -46,7 +46,7 @@ const CosmosCommitSigners = type({
   blockIdFlag: "0 <= number <= 3",
   validatorAddress: "string.alphanumeric == 40 | string == 0",
   timestamp: "string.date.iso",
-  signature: "string.base64 == 88| null",
+  signature: "string.base64 | null",
 })
   .or("null")
   .array();
@@ -66,7 +66,7 @@ const Tm2Precommits = type({
   blockId: PrecommitBlockId,
   timestamp: "string.date.iso",
   validatorAddress: "string.alphanumeric",
-  signature: "string.base64 == 88| null",
+  signature: "string.base64 | null",
   validatorIndex: "string.integer.parse",
 })
   .or("null")

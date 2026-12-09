@@ -182,6 +182,7 @@ export async function commitToBlock(
 
   let signed: number = 0;
   let signature: string | undefined;
+  const storeSig = chain.storeSignatures === true; // opt-in, signatures can be huge (ML-DSA)
   let precommitted: boolean | undefined;
 
   if ("signatures" in commitData && commitData.signatures != null) {
@@ -190,7 +191,7 @@ export async function commitToBlock(
     if (sig != null) {
       precommitted = sig.blockIdFlag === 2;
       signed = sig.blockIdFlag === 2 || sig.blockIdFlag === 3 ? 1 : 0;
-      if (signed === 1 && sig.signature != null) signature = sig.signature;
+      if (storeSig && signed === 1 && sig.signature != null) signature = sig.signature;
     } else if (activeSetHex?.has(valconsHex ?? "")) {
       // No signature entry, but the validator is a known active-set member - a clear miss,
       // no further request needed.
@@ -214,7 +215,7 @@ export async function commitToBlock(
     if (pre != null) {
       precommitted = pre.type === 2;
       signed = pre.type === 2 || pre.type === 3 ? 1 : 0;
-      if (signed === 1 && pre.signature != null) signature = pre.signature;
+      if (storeSig && signed === 1 && pre.signature != null) signature = pre.signature;
     }
   } else {
     signed = 0;

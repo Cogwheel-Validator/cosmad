@@ -51,6 +51,7 @@ rejected with `400`. Trailing slashes are ignored.
 }
 ```
 
+`signature` is `null` unless the chain sets `store_signatures = true` (off by default) and you signed the block.
 `signed`: `1` signed, `0` active but missed, `-1` not in the active set.
 `height` is a string (heights can exceed JS safe integers).
 `hash` is hex for `bft`, base64 for `tm2`.

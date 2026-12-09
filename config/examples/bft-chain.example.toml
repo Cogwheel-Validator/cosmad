@@ -107,6 +107,13 @@ max_blocks_per_poll = 100
 # Turn it back off once the troublesome block has been skipped.
 allow_block_gaps = false
 
+# Store each block's raw validator signature. Default false.
+# Not needed for alerting or signed/missed stats (those only use whether you
+# signed). Signatures are ~64 bytes with ed25519 but ~3.3 KB with post-quantum
+# schemes like ML-DSA, which would bloat the database quickly. When false the
+# API returns `signature: null`. Enabling later does not backfill old blocks.
+store_signatures = false
+
 # -----------------------------------------------------------------------------
 # Alerting
 # -----------------------------------------------------------------------------
