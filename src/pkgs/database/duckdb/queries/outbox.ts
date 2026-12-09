@@ -4,6 +4,7 @@ import type { Result } from "../../../models/result";
 import type { NotificationOutbox } from "../../tables";
 import { toError } from "../errors";
 import { outboxToRow, rowToOutbox } from "../mappers";
+import { withTransaction } from "../transaction";
 
 const toTs = (date: Date) => new DuckDBTimestampValue(BigInt(date.getTime()) * 1000n);
 
@@ -19,8 +20,7 @@ export async function enqueueNotifications(
        created_at, delivered_at, last_error)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
   try {
-    await conn.run("BEGIN TRANSACTION");
-    try {
+    await withTransaction(conn, async () => {
       for (const item of items) {
         const row = outboxToRow(item);
         await conn.run(sql, [
@@ -37,11 +37,7 @@ export async function enqueueNotifications(
           row.lastError,
         ]);
       }
-      await conn.run("COMMIT");
-    } catch (error) {
-      await conn.run("ROLLBACK");
-      throw error;
-    }
+    });
     return { ok: true, value: undefined };
   } catch (error) {
     log.error("Error enqueueing %d notifications: %s", items.length, error);
