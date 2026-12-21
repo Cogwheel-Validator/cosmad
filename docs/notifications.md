@@ -13,13 +13,22 @@ chain entirely, so repeat all fields.
 
 Every notification is written to the database (the `notification_outbox` table,
 one row per notifier) before it is sent, so it is not lost when a notifier is
-down or Cosmad restarts.
+down or Cosmad restarts. It is written in the same transaction as the alert change it
+belongs to (alert opened, repeat counted, alert closed): either both are stored or neither is.
 
 - A **round** is 3 quick attempts (0.5 s, then 1 s apart). If all fail, the notification waits and
   a new round starts after a pause: `notify_retry_pause` (default 5 minutes), doubled after every
   failed round (5, 10, 20, 40 minutes ...) up to `notify_retry_max_pause` (default 1 hour). It keeps
   going until delivered.
-- Notifiers are tracked separately: a Discord outage never causes duplicate Telegram messages.
+- A notification the service rejects outright (HTTP 4xx other than 408/429: deleted webhook,
+  revoked bot token, unknown chat) is not retried: it is given up and logged as an error, with the
+  reason kept in `last_error`. Fix the notifier config to receive later alerts.
+- Notifiers are tracked separately: a Discord outage never causes duplicate Telegram messages, and
+  a long backlog for one notifier never holds up the others.
+- If the database can't store an alert change, nothing is changed and the alert is detected and
+  stored again on the next poll. Meanwhile its notification is sent directly, best effort, at most
+  once an hour instead of on every poll. Once the database works again the notification is
+  stored and sent normally, so it can arrive a second time.
 - For one alert and notifier, messages are delivered in order (opened, repeat, closed).
 - An opened/repeat message that is still undelivered when its alert closes is dropped, since it
   would only mislead. The closed message is still delivered.
