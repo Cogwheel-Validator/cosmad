@@ -394,22 +394,9 @@ export async function doPoll(
   events.push(...alertEval.evaluateEndpoints(endpointChecks(chain, query), openAlerts));
 
   for (const event of events) {
-    // Persisted first: if we crash after this the event is re-detected and sent again rather than lost.
-    await dispatcher.enqueue(event, chain.chainId);
-    if (event.kind === "open") {
-      const r = await ingest.ingestAlert(event.alert);
-      if (!r.ok) chainLog.error("Failed to insert alert %s: %s", event.alert.alertId, r.error);
-    } else if (event.kind === "repeat") {
-      const r = await db.touchAlertNotified(
-        event.alert.alertId,
-        new Date(),
-        event.alert.repeatCount + 1,
-      );
-      if (!r.ok) chainLog.error("Failed to touch alert %s: %s", event.alert.alertId, r.error);
-    } else {
-      const r = await ingest.closeAlert(event.alert.alertId, event.closedAt);
-      if (!r.ok) chainLog.error("Failed to close alert %s: %s", event.alert.alertId, r.error);
-    }
+    // State change + outbox rows in one transaction. On failure nothing changed and the event is
+    // re-detected next poll (the dispatcher logs it and handles the direct-send fallback).
+    await dispatcher.applyEvent(event, chain.chainId);
   }
   await dispatcher.deliverPending();
 }
@@ -475,6 +462,7 @@ async function pollChain(
   }
 
   const blocks: Block[] = [];
+  let storedNew = true;
   if (fromHeight <= rpcHeight) {
     const maxBlocksPerPoll = chain.maxBlocksPerPoll ?? DEFAULT_MAX_BLOCKS_PER_POLL;
     const toHeight = Math.min(rpcHeight, fromHeight + maxBlocksPerPoll - 1);
@@ -550,11 +538,15 @@ async function pollChain(
       const ingestResult = await ingest.ingestBlocks(blocks);
       if (!ingestResult.ok) {
         chainLog.error("Block ingestion failed: %s", ingestResult.error);
+        storedNew = false;
       }
     }
   }
 
-  const lastBlock = blocks[blocks.length - 1];
+  // Alerts are evaluated against what is actually stored: after a failed ingestion the windows
+  // end at the last stored block, not at heights that never made it into the database (whose
+  // rows would be missing and read as "not missed").
+  const lastBlock = storedNew ? blocks[blocks.length - 1] : undefined;
   const latestHeight = lastBlock != null ? lastBlock.height : (dbHeight ?? BigInt(rpcHeight));
 
   // Small trailing window (not the full signing window) for the consecutive-miss check, which
@@ -617,7 +609,6 @@ export async function runChainWorker(
     chain.rangeChunkSize,
   );
   const ingest = new IngestLayer(db, chain.chainId);
-  const alertEval = new AlertEvaluator(chain.chainId, chain.alertConfig);
   const dispatcher = new NotificationDispatcher(chain.alertConfig, globalAlerts, db);
 
   // Bech32 valcons -> hex
@@ -630,6 +621,8 @@ export async function runChainWorker(
     resolveSigningWindowSize(chain, query, chainLog),
     query.getLatestCommit(),
   ]);
+
+  const alertEval = new AlertEvaluator(chain.chainId, chain.alertConfig, signingWindowSize);
 
   const activeSetHex = startupHeight.ok
     ? await fetchActiveSetHex(

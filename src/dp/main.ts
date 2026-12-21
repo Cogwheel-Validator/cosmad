@@ -40,6 +40,12 @@ async function main() {
   log.info("Ingestion process starting");
 
   const connection = await EngineConnection.connect(config.engineSocketPath, "writer");
+  // Without the engine nothing can be stored or evaluated; requests now fail fast instead of
+  // hanging, but a writer with no engine is useless - exit so the supervisor sees it.
+  connection.onUnexpectedClose((reason) => {
+    log.fatal("Lost the engine connection (%s), exiting", reason);
+    process.exit(1);
+  });
   const stopFns: Array<() => void> = [() => connection.close()];
 
   if (config.globalAlerts.healthCheck?.enabled) {

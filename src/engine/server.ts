@@ -17,6 +17,7 @@ import {
   notificationToWire,
   WRITE_REQUEST_TYPES,
   wireToAlert,
+  wireToAlertStateChange,
   wireToBlock,
   wireToInactivity,
   wireToNotification,
@@ -72,6 +73,8 @@ const handlers: Handlers = {
   touchAlertNotified: (p, { db }) =>
     db.touchAlertNotified(p.alertId, new Date(p.notifiedAt), p.repeatCount),
   enqueueNotifications: (p, { db }) => db.enqueueNotifications(p.items.map(wireToNotification)),
+  applyAlertEvent: (p, { db }) =>
+    db.applyAlertEvent(wireToAlertStateChange(p.change), p.items.map(wireToNotification)),
   getPendingNotifications: async (p, { db }) => {
     const r = await db.getPendingNotifications(p.chainId, p.limit);
     return r.ok ? { ok: true, value: r.value.map(notificationToWire) } : r;

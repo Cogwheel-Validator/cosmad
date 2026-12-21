@@ -1,5 +1,6 @@
 /** biome-ignore-all lint/suspicious/noConfusingVoidType: <result requires void since we are mapping the result to a response> */
 import { ChainSignatureStats } from "../pkgs/database/analytics";
+import type { AlertStateChange } from "../pkgs/database/interfaces";
 import { Alert, Block, NotificationOutbox, ValidatorInactivity } from "../pkgs/database/tables";
 
 /**
@@ -210,6 +211,44 @@ export function wireToChainSignatureStats(wire: WireChainSignatureStats): ChainS
 
 export type chainType = "bft" | "tm2";
 
+/** JSON-safe wire shape for an AlertStateChange. */
+export type WireAlertStateChange =
+  | { kind: "open"; alert: WireAlert }
+  | { kind: "close"; alertId: string; closedAt: string }
+  | { kind: "repeat"; alertId: string; notifiedAt: string; repeatCount: number };
+
+export function alertStateChangeToWire(change: AlertStateChange): WireAlertStateChange {
+  switch (change.kind) {
+    case "open":
+      return { kind: "open", alert: alertToWire(change.alert) };
+    case "close":
+      return { kind: "close", alertId: change.alertId, closedAt: change.closedAt.toISOString() };
+    case "repeat":
+      return {
+        kind: "repeat",
+        alertId: change.alertId,
+        notifiedAt: change.notifiedAt.toISOString(),
+        repeatCount: change.repeatCount,
+      };
+  }
+}
+
+export function wireToAlertStateChange(wire: WireAlertStateChange): AlertStateChange {
+  switch (wire.kind) {
+    case "open":
+      return { kind: "open", alert: wireToAlert(wire.alert) };
+    case "close":
+      return { kind: "close", alertId: wire.alertId, closedAt: new Date(wire.closedAt) };
+    case "repeat":
+      return {
+        kind: "repeat",
+        alertId: wire.alertId,
+        notifiedAt: new Date(wire.notifiedAt),
+        repeatCount: wire.repeatCount,
+      };
+  }
+}
+
 export interface EngineOps {
   appendBlocks: { params: { chainId: string; blocks: WireBlock[] }; result: void };
   insertBlocks: { params: { chainId: string; blocks: WireBlock[] }; result: void };
@@ -228,6 +267,10 @@ export interface EngineOps {
   };
   enqueueNotifications: {
     params: { chainId: string; items: WireNotification[] };
+    result: void;
+  };
+  applyAlertEvent: {
+    params: { chainId: string; change: WireAlertStateChange; items: WireNotification[] };
     result: void;
   };
   getPendingNotifications: {
@@ -302,6 +345,7 @@ export const WRITE_REQUEST_TYPES: ReadonlySet<EngineRequestBody["type"]> = new S
   "closeAlert",
   "touchAlertNotified",
   "enqueueNotifications",
+  "applyAlertEvent",
   "markNotificationDelivered",
   "markNotificationFailed",
   "pruneNotifications",

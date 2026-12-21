@@ -4,7 +4,7 @@ import {
   type ChainSignatureStats,
   DailyBlockStats,
 } from "../pkgs/database/analytics";
-import type { IApiReadDb, IWriteDb } from "../pkgs/database/interfaces";
+import type { AlertStateChange, IApiReadDb, IWriteDb } from "../pkgs/database/interfaces";
 import type {
   Alert,
   Block,
@@ -13,6 +13,7 @@ import type {
 } from "../pkgs/database/tables";
 import type { Result } from "../pkgs/models/result";
 import {
+  alertStateChangeToWire,
   alertToWire,
   blockToWire,
   type chainType,
@@ -45,32 +46,85 @@ function toResult<K extends keyof EngineOps, T>(
  * One socket connection to the engine, shared across every chain a process
  * cares about - EngineClient (below) is a lightweight per-chain view over it.
  */
+/** Options for EngineConnection.connect. */
+export interface EngineConnectionOptions {
+  /**
+   * How long a request may wait for the engine's answer before it fails with a timeout error
+   * (0 disables the timeout). Without one, a hung engine would leave every caller waiting forever:
+   * a chain worker would never finish its poll and so never poll again. Note a timed-out request
+   * may still be carried out by the engine later.
+   */
+  requestTimeoutMs?: number;
+}
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+
+interface PendingRequest {
+  resolve: (response: EngineResponse) => void;
+  timer: NodeJS.Timeout | undefined;
+}
+
 export class EngineConnection {
   private socket: Socket;
   private nextId = 1;
-  private pending = new Map<number, (response: EngineResponse) => void>();
+  private pending = new Map<number, PendingRequest>();
+  private requestTimeoutMs: number;
+  // Set once the socket is gone: every pending and later request then fails with this reason.
+  private closedReason: string | undefined;
+  private closing = false;
+  private closeListeners: Array<(reason: string) => void> = [];
 
-  private constructor(socket: Socket) {
+  private constructor(socket: Socket, options: EngineConnectionOptions) {
     this.socket = socket;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     onLines(socket, (line) => {
       const response = JSON.parse(line) as EngineResponse;
-      const resolve = this.pending.get(response.id);
-      if (resolve) {
+      const entry = this.pending.get(response.id);
+      if (entry) {
         this.pending.delete(response.id);
-        resolve(response);
+        if (entry.timer) clearTimeout(entry.timer);
+        entry.resolve(response);
       }
     });
+    socket.on("error", (err) => this.markClosed(`engine connection error: ${err.message}`));
+    socket.on("close", () => this.markClosed("engine connection closed"));
   }
 
-  public static async connect(socketPath: string, role: EngineRole): Promise<EngineConnection> {
+  public static async connect(
+    socketPath: string,
+    role: EngineRole,
+    options: EngineConnectionOptions = {},
+  ): Promise<EngineConnection> {
     const socket = await new Promise<Socket>((resolve, reject) => {
       const s = createConnection(socketPath);
-      s.once("connect", () => resolve(s));
+      s.once("connect", () => {
+        s.off("error", reject);
+        resolve(s);
+      });
       s.once("error", reject);
     });
-    const connection = new EngineConnection(socket);
+    const connection = new EngineConnection(socket, options);
     sendLine(socket, { type: "hello", role });
     return connection;
+  }
+
+  /**
+   * Registers a listener called once if the connection goes away without close() having been
+   * called (engine crashed, socket error).
+   */
+  public onUnexpectedClose(listener: (reason: string) => void): void {
+    this.closeListeners.push(listener);
+  }
+
+  private markClosed(reason: string): void {
+    if (this.closedReason != null) return;
+    this.closedReason = reason;
+    for (const [id, entry] of this.pending) {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.resolve({ id, body: { ok: false, error: reason } });
+    }
+    this.pending.clear();
+    if (!this.closing) for (const listener of this.closeListeners) listener(reason);
   }
 
   public forChain(chainId: string, chainType: chainType): EngineClient {
@@ -91,13 +145,30 @@ export class EngineConnection {
 
   public request(body: EngineRequestBody): Promise<EngineResponse> {
     const id = this.nextId++;
+    if (this.closedReason != null) {
+      return Promise.resolve({ id, body: { ok: false, error: this.closedReason } });
+    }
     return new Promise((resolve) => {
-      this.pending.set(id, resolve);
+      const timer =
+        this.requestTimeoutMs > 0
+          ? setTimeout(() => {
+              if (!this.pending.delete(id)) return;
+              resolve({
+                id,
+                body: {
+                  ok: false,
+                  error: `engine request '${body.type}' timed out after ${this.requestTimeoutMs}ms`,
+                },
+              });
+            }, this.requestTimeoutMs)
+          : undefined;
+      this.pending.set(id, { resolve, timer });
       sendLine(this.socket, { id, body });
     });
   }
 
   public close(): void {
+    this.closing = true;
     this.socket.end();
   }
 }
@@ -209,6 +280,19 @@ export class EngineClient implements IWriteDb {
       type: "enqueueNotifications",
       chainId: this.chainId,
       items: items.map(notificationToWire),
+    });
+    return toResult(response, () => undefined);
+  }
+
+  public async applyAlertEvent(
+    change: AlertStateChange,
+    notifications: NotificationOutbox[],
+  ): Promise<Result<void, Error>> {
+    const response = await this.connection.request({
+      type: "applyAlertEvent",
+      chainId: this.chainId,
+      change: alertStateChangeToWire(change),
+      items: notifications.map(notificationToWire),
     });
     return toResult(response, () => undefined);
   }
