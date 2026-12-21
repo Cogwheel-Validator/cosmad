@@ -1,15 +1,15 @@
 import { randomUUID } from "node:crypto";
 import type { AlertConfig } from "@/config/alert_types";
 import type { ConfigLoaderData } from "@/config/config_loader";
-import type { IWriteDb } from "@/pkgs/database/interfaces";
-import { NotificationOutbox } from "@/pkgs/database/tables";
+import type { AlertStateChange, IWriteDb } from "@/pkgs/database/interfaces";
+import { Alert, NotificationOutbox } from "@/pkgs/database/tables";
 import logger from "@/pkgs/logger";
 import type { Result } from "@/pkgs/models/result";
 import type { AlertContext, AlertEvent } from "../types";
 import { DiscordNotifier } from "./discord";
 import { PagerdutyNotifier } from "./pagerduty";
 import { TelegramNotifier } from "./telegram";
-import type { AlertNotification, Notifier } from "./types";
+import { type AlertNotification, type Notifier, PermanentNotifyError } from "./types";
 
 type AlertConfigType = typeof AlertConfig.infer;
 type GlobalAlertsConfig = ConfigLoaderData["globalAlerts"];
@@ -28,7 +28,11 @@ const DELIVERY_INTERVAL_MS = 10_000;
 // Delivered notifications are kept this long for inspection before being pruned.
 const RETENTION_MS = 7 * 24 * 3_600_000;
 const PRUNE_INTERVAL_MS = 3_600_000;
+// Pending notifications read per pass, per notifier.
 const PENDING_LIMIT = 500;
+// While alert events can't be persisted, the same notification is sent directly at most once
+// per this period (the evaluator re-detects the event every poll until it is persisted).
+const DIRECT_RESEND_MS = 600_000; // or about 10 minutes, might be too long or short sometimes so this is the middle ground
 
 export interface NamedNotifier {
   name: string;
@@ -57,6 +61,9 @@ export class NotificationDispatcher {
   // Delivery passes are chained so they never overlap (which would double-send a notification).
   private delivering: Promise<void> = Promise.resolve();
   private lastPrune = 0;
+  // Notifications sent directly because their event couldn't be persisted, keyed by
+  // directSendKey: the alert id they were sent under and when. In memory only.
+  private sentDirectly = new Map<string, { alertId: string; at: number }>();
 
   constructor(
     chainAlertConfig: AlertConfigType,
@@ -100,15 +107,26 @@ export class NotificationDispatcher {
   }
 
   /**
-   * Persists the event's notification, one outbox row per notifier, so it is delivered even if
-   * the notifier is down for a while or the process restarts. Call before applying the event's
-   * state change: a crash in between then re-sends (at least once) instead of losing it.
-   * If the outbox itself can't be written the notification is sent directly, best effort.
+   * Applies an alert event: the alert's state change and one outbox row per notifier are written
+   * in a single transaction, so either both happen or neither does. The outbox rows are then
+   * delivered (and retried) by deliverPending, even across restarts.
+   *
+   * If the write fails, nothing changed: the evaluator sees the old state on the next poll and
+   * produces the event again, and it is retried then. Meanwhile the notification is sent
+   * directly, best effort - but only once per DIRECT_RESEND_MS for the same alert, not on every
+   * poll. A later successful write of an "open" reuses the alert id the direct notification was
+   * sent under, so its eventual "closed" resolves the same incident (e.g. PagerDuty's dedup key).
    */
-  async enqueue(event: AlertEvent, chainId: string): Promise<void> {
-    if (this.notifiers.length === 0) return;
-    const notification = buildNotification(event, chainId);
+  async applyEvent(event: AlertEvent, chainId: string): Promise<Result<void, Error>> {
+    const key = directSendKey(event);
     const now = new Date();
+    const direct = key != null ? this.sentDirectly.get(key) : undefined;
+    const applied =
+      event.kind === "open" && direct != null && direct.alertId !== event.alert.alertId
+        ? { ...event, alert: new Alert({ ...event.alert, alertId: direct.alertId }) }
+        : event;
+
+    const notification = buildNotification(applied, chainId);
     const payload = JSON.stringify(notification);
     const rows = this.notifiers.map(
       ({ name }) =>
@@ -123,9 +141,22 @@ export class NotificationDispatcher {
           createdAt: now,
         }),
     );
-    const r = await this.db.enqueueNotifications(rows);
-    if (r.ok) return;
-    log.error("Failed to enqueue notifications for alert %s: %s", notification.alertId, r.error);
+    const r = await this.db.applyAlertEvent(toStateChange(applied, now), rows);
+    if (r.ok) {
+      if (key != null) this.sentDirectly.delete(key);
+      return r;
+    }
+
+    log.error(
+      "Failed to persist %s event for alert %s, will retry next poll: %s",
+      applied.kind,
+      applied.alert.alertId,
+      r.error,
+    );
+    // Repeats are reminders: skipping one while the database is failing loses nothing.
+    if (key == null || this.notifiers.length === 0) return r;
+    if (direct != null && now.getTime() - direct.at < DIRECT_RESEND_MS) return r;
+    this.sentDirectly.set(key, { alertId: applied.alert.alertId, at: now.getTime() });
     await Promise.all(
       this.notifiers.map(async ({ name, notifier }) => {
         const sent = await this.sendRound(notifier, notification);
@@ -134,6 +165,7 @@ export class NotificationDispatcher {
         }
       }),
     );
+    return r;
   }
 
   /** Attempts every notification that is due. Safe to call at any time and from anywhere. */
@@ -192,6 +224,24 @@ export class NotificationDispatcher {
         continue;
       }
 
+      if (result.error instanceof PermanentNotifyError) {
+        // Retrying can't fix this (e.g. deleted webhook) - give up on this one instead of letting
+        // it, and every later notification for this alert, retry forever.
+        log.error(
+          "Notifier %s permanently rejected the notification for alert %s, giving up: %s",
+          row.notifier,
+          row.alertId,
+          result.error,
+        );
+        const r = await this.db.markNotificationDelivered(
+          row.id,
+          new Date(),
+          `gave up: ${result.error.message}`,
+        );
+        if (!r.ok) log.error("Failed to drop notification %s: %s", row.id, r.error);
+        continue;
+      }
+
       const failedRounds = row.failedRounds + 1;
       const pause = retryPause(failedRounds, this.retryPauseMs, this.maxRetryPauseMs);
       log.warn(
@@ -237,12 +287,41 @@ export class NotificationDispatcher {
     let last: Result<void, Error> = { ok: false, error: new Error("not attempted") };
     for (let attempt = 1; attempt <= SEND_ATTEMPTS; attempt++) {
       last = await notifier.send(notification);
-      if (last.ok) return last;
+      if (last.ok || last.error instanceof PermanentNotifyError) return last;
       if (attempt < SEND_ATTEMPTS) {
         await new Promise((resolve) => setTimeout(resolve, this.sendRetryDelayMs * attempt));
       }
     }
     return last;
+  }
+}
+
+/** Identifies an event for the direct-send fallback; undefined for repeats (never sent directly). */
+function directSendKey(event: AlertEvent): string | undefined {
+  switch (event.kind) {
+    case "open":
+      return `open\0${event.alert.alertType}\0${event.alert.subject ?? ""}`;
+    case "close":
+      return `close\0${event.alert.alertId}`;
+    case "repeat":
+      return undefined;
+  }
+}
+
+/** The alert-table side of an event. */
+function toStateChange(event: AlertEvent, now: Date): AlertStateChange {
+  switch (event.kind) {
+    case "open":
+      return { kind: "open", alert: event.alert };
+    case "close":
+      return { kind: "close", alertId: event.alert.alertId, closedAt: event.closedAt };
+    case "repeat":
+      return {
+        kind: "repeat",
+        alertId: event.alert.alertId,
+        notifiedAt: now,
+        repeatCount: event.alert.repeatCount + 1,
+      };
   }
 }
 
