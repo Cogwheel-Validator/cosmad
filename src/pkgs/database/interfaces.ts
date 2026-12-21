@@ -2,6 +2,12 @@ import type { Result } from "../models/result";
 import type { BlockWindowStats, ChainSignatureStats, DailyBlockStats } from "./analytics";
 import type { Alert, Block, NotificationOutbox, ValidatorInactivity } from "./tables";
 
+/** The alert-table side of an alert event, applied together with its notifications. */
+export type AlertStateChange =
+  | { kind: "open"; alert: Alert }
+  | { kind: "close"; alertId: string; closedAt: Date }
+  | { kind: "repeat"; alertId: string; notifiedAt: Date; repeatCount: number };
+
 // Interface for methods that provide read only access to the database.
 // Necessary for the databases where you need to read but not write.
 export interface IReadDb {
@@ -38,6 +44,11 @@ export interface IWriteDb extends IReadDb {
   // Notification outbox: notifications persisted before sending so they are retried until
   // delivered, even across restarts.
   enqueueNotifications(items: NotificationOutbox[]): Promise<Result<void, Error>>;
+  // Applies an alert state change and queues its notifications atomically (both or neither).
+  applyAlertEvent(
+    change: AlertStateChange,
+    notifications: NotificationOutbox[],
+  ): Promise<Result<void, Error>>;
   // Undelivered notifications, oldest first.
   getPendingNotifications(limit: number): Promise<Result<NotificationOutbox[], Error>>;
   // Marks a notification delivered, or (with a note saying why) dropped without being sent.

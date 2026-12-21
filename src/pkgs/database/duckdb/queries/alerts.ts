@@ -10,19 +10,15 @@ import { alertToRow, rowToAlert } from "../mappers";
  * @param alert data containing all alert information
  * @returns promise wrapped result of the insert
  */
-export async function insertAlert(
-  conn: DuckDBConnection,
-  log: Logger,
-  alert: Alert,
-): Promise<Result<void, Error>> {
-  log.debug("Inserting alert %s into the database", alert.alertId);
+const INSERT_ALERT_SQL = `
+  INSERT INTO alerts
+    (alert_id, chain_id, alert_type, subject, opened_at, closed_at, last_notified_at, repeat_count)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
+
+/** Runs the alert insert, throwing on error. Shared with the alert-event transaction. */
+export async function runInsertAlert(conn: DuckDBConnection, alert: Alert): Promise<void> {
   const row = alertToRow(alert);
-  const sql = `
-    INSERT INTO alerts
-      (alert_id, chain_id, alert_type, subject, opened_at, closed_at, last_notified_at, repeat_count)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `;
-  const values = [
+  await conn.run(INSERT_ALERT_SQL, [
     row.alertId,
     row.chainId,
     row.alertType,
@@ -31,9 +27,47 @@ export async function insertAlert(
     row.closedAt,
     row.lastNotifiedAt,
     row.repeatCount,
-  ];
+  ]);
+}
+
+/** Runs the alert close, throwing on error. Shared with the alert-event transaction. */
+export async function runCloseAlert(
+  conn: DuckDBConnection,
+  alertId: string,
+  closedAt: Date,
+): Promise<void> {
+  const ts = new DuckDBTimestampValue(BigInt(closedAt.getTime()) * 1000n);
+  await conn.run(`UPDATE alerts SET closed_at = ? WHERE alert_id = ?`, [ts, alertId]);
+}
+
+/** Runs the notified/repeat-count update, throwing on error. Shared with the alert-event transaction. */
+export async function runTouchAlertNotified(
+  conn: DuckDBConnection,
+  alertId: string,
+  notifiedAt: Date,
+  repeatCount: number,
+): Promise<void> {
+  const ts = new DuckDBTimestampValue(BigInt(notifiedAt.getTime()) * 1000n);
+  await conn.run(`UPDATE alerts SET last_notified_at = ?, repeat_count = ? WHERE alert_id = ?`, [
+    ts,
+    repeatCount,
+    alertId,
+  ]);
+}
+
+/**
+ * insertAlert inserts an alert into the database
+ * @param alert data containing all alert information
+ * @returns promise wrapped result of the insert
+ */
+export async function insertAlert(
+  conn: DuckDBConnection,
+  log: Logger,
+  alert: Alert,
+): Promise<Result<void, Error>> {
+  log.debug("Inserting alert %s into the database", alert.alertId);
   try {
-    await conn.run(sql, values);
+    await runInsertAlert(conn, alert);
     log.info("Alert %s inserted successfully", alert.alertId);
     return { ok: true, value: undefined };
   } catch (error) {
@@ -112,10 +146,8 @@ export async function closeAlert(
   alertId: string,
   closedAt: Date,
 ): Promise<Result<void, Error>> {
-  const ts = new DuckDBTimestampValue(BigInt(closedAt.getTime()) * 1000n);
-  const sql = `UPDATE alerts SET closed_at = ? WHERE alert_id = ?`;
   try {
-    await conn.run(sql, [ts, alertId]);
+    await runCloseAlert(conn, alertId, closedAt);
     log.info("Alert %s closed at %s", alertId, closedAt.toISOString());
     return { ok: true, value: undefined };
   } catch (error) {
@@ -138,10 +170,8 @@ export async function touchAlertNotified(
   notifiedAt: Date,
   repeatCount: number,
 ): Promise<Result<void, Error>> {
-  const ts = new DuckDBTimestampValue(BigInt(notifiedAt.getTime()) * 1000n);
-  const sql = `UPDATE alerts SET last_notified_at = ?, repeat_count = ? WHERE alert_id = ?`;
   try {
-    await conn.run(sql, [ts, repeatCount, alertId]);
+    await runTouchAlertNotified(conn, alertId, notifiedAt, repeatCount);
     log.debug("Alert %s marked notified (repeatCount=%d)", alertId, repeatCount);
     return { ok: true, value: undefined };
   } catch (error) {

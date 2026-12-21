@@ -6,7 +6,7 @@ import { DuckDBInstance } from "@duckdb/node-api";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { latestMigrationVersion } from "../duckdb/migrations";
 import { RWDB } from "../duckdb/rw_db";
-import { Alert, Block, ValidatorInactivity } from "../tables";
+import { Alert, Block, NotificationOutbox, ValidatorInactivity } from "../tables";
 
 const testDir = join(tmpdir(), `cosmad_test_rw_${Date.now()}`);
 const chainId = "test";
@@ -565,5 +565,80 @@ describe("RWDB versioning", () => {
       d.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Transactions vs. the shared write connection
+// ---------------------------------------------------------------------------
+
+describe("RWDB alert-event transactions", () => {
+  const txChain = "tx-isolation";
+
+  test("a rolled-back alert event doesn't take concurrent writes of other callers with it", async () => {
+    const dup = new Alert({
+      alertId: "tx-dup",
+      chainId: txChain,
+      alertType: "stalled",
+      openedAt: new Date(),
+    });
+    assert((await db.insertAlert(dup)).ok);
+
+    // Every applyAlertEvent fails on the duplicate id and rolls back, while blocks are written
+    // concurrently. On a shared connection those block writes could land inside the doomed
+    // transactions and vanish with them.
+    const failing = Array.from({ length: 20 }, () =>
+      db.applyAlertEvent({ kind: "open", alert: dup }, []),
+    );
+    const appends = Array.from({ length: 20 }, (_, i) =>
+      db.insertBlocks(txChain, [
+        new Block({
+          chainId: txChain,
+          height: BigInt(i + 1),
+          hash: "AA",
+          time: new Date(),
+          signed: 1,
+          signature: undefined,
+          chainType: "bft",
+        }),
+      ]),
+    );
+    const [failed, appended] = await Promise.all([Promise.all(failing), Promise.all(appends)]);
+    expect(failed.every((r) => !r.ok)).toBe(true);
+    expect(appended.every((r) => r.ok)).toBe(true);
+
+    const stored = await db.getBlockByRange(txChain, 1n, 20n, "bft");
+    assert(stored.ok);
+    expect(stored.value).toHaveLength(20);
+  });
+
+  test("a failed alert event leaves neither the state change nor its notifications", async () => {
+    const r = await db.applyAlertEvent(
+      {
+        kind: "open",
+        alert: new Alert({
+          alertId: "tx-dup",
+          chainId: txChain,
+          alertType: "stalled",
+          openedAt: new Date(),
+        }),
+      },
+      [
+        new NotificationOutbox({
+          id: "tx-n1",
+          chainId: txChain,
+          alertId: "tx-dup",
+          notifier: "telegram",
+          kind: "opened",
+          payload: "{}",
+          nextAttemptAt: new Date(),
+          createdAt: new Date(),
+        }),
+      ],
+    );
+    expect(r.ok).toBe(false);
+    const pending = await db.getPendingNotifications(txChain, 10);
+    assert(pending.ok);
+    expect(pending.value).toHaveLength(0);
   });
 });

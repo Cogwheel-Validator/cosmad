@@ -1,13 +1,12 @@
 import type { DuckDBConnection } from "@duckdb/node-api";
 
-// DuckDB connections cannot nest transactions, and the RW connection is shared by many
-// concurrent async callers. Chain every transaction per connection so they run one at a time.
+// DuckDB connections cannot nest transactions, so transactions are chained per connection and
+// run one at a time. Only pass a connection reserved for transactions (RWDB's txConn): any other
+// statement run on the same connection between BEGIN and COMMIT would silently become part of
+// the transaction.
 const queues = new WeakMap<DuckDBConnection, Promise<unknown>>();
 
-export function withTransaction<T>(
-  conn: DuckDBConnection,
-  fn: () => Promise<T>,
-): Promise<T> {
+export function withTransaction<T>(conn: DuckDBConnection, fn: () => Promise<T>): Promise<T> {
   const run = async (): Promise<T> => {
     await conn.run("BEGIN TRANSACTION");
     try {

@@ -4,11 +4,12 @@ import type { Logger } from "pino";
 import logger from "../../logger";
 import type { Result } from "../../models/result";
 import type { BlockWindowStats, ChainSignatureStats, DailyBlockStats } from "../analytics";
-import type { IWriteDb } from "../interfaces";
+import type { AlertStateChange, IWriteDb } from "../interfaces";
 import { generateCreateTableStatements } from "../sql/generate";
 import type { Constructor } from "../sql/types";
 import { Alert, Block, NotificationOutbox, ValidatorInactivity, Version } from "../tables";
 import { latestMigrationVersion, migrations } from "./migrations";
+import * as alertEventQueries from "./queries/alert_events";
 import * as alertQueries from "./queries/alerts";
 import * as blockQueries from "./queries/blocks";
 import * as inactivityQueries from "./queries/inactivity";
@@ -27,8 +28,14 @@ const READER_POOL_SIZE = 10;
 // A duckdb instance that can read and write data.
 export class RWDB {
   instance: DuckDBInstance;
+  // Shared auto-commit write connection: every statement on it commits on its own.
   conn: DuckDBConnection;
   log: Logger;
+  // Dedicated to multi-statement transactions (see withTransaction). Kept apart from `conn`
+  // because `conn` is shared by every chain's concurrent writes: a BEGIN there would pull
+  // whatever other statements happen to run before its COMMIT into the same transaction,
+  // hiding them from the reader connections until then and undoing them on a ROLLBACK.
+  private txConn: DuckDBConnection;
   private readConns: DuckDBConnection[];
   private nextReadConnIdx = 0;
 
@@ -36,10 +43,12 @@ export class RWDB {
   private constructor(
     instance: DuckDBInstance,
     conn: DuckDBConnection,
+    txConn: DuckDBConnection,
     readConns: DuckDBConnection[],
   ) {
     this.instance = instance;
     this.conn = conn;
+    this.txConn = txConn;
     this.readConns = readConns;
     this.log = logger.child({ module: "RWDB" });
   }
@@ -79,12 +88,13 @@ export class RWDB {
       );
     }
     const conn = await instance.connect();
+    const txConn = await instance.connect();
     const readConns = await Promise.all(
       Array.from({ length: READER_POOL_SIZE }, () => instance.connect()),
     );
     log.info("Database opened in %dms", Date.now() - openStartedAt);
 
-    const rwdb = new RWDB(instance, conn, readConns);
+    const rwdb = new RWDB(instance, conn, txConn, readConns);
     rwdb.log.info("Database connection established successfully");
     await rwdb.initSchema();
     return rwdb;
@@ -182,6 +192,7 @@ export class RWDB {
 
   public close() {
     this.conn.closeSync();
+    this.txConn.closeSync();
     for (const conn of this.readConns) conn.closeSync();
     this.instance.closeSync();
     this.log.debug("Database connection closed successfully");
@@ -240,7 +251,14 @@ export class RWDB {
   }
 
   public enqueueNotifications(items: NotificationOutbox[]): Promise<Result<void, Error>> {
-    return outboxQueries.enqueueNotifications(this.conn, this.log, items);
+    return outboxQueries.enqueueNotifications(this.txConn, this.log, items);
+  }
+
+  public applyAlertEvent(
+    change: AlertStateChange,
+    notifications: NotificationOutbox[],
+  ): Promise<Result<void, Error>> {
+    return alertEventQueries.applyAlertEvent(this.txConn, this.log, change, notifications);
   }
 
   public getPendingNotifications(

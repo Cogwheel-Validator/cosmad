@@ -1,6 +1,6 @@
 import type { Result } from "../../models/result";
 import type { BlockWindowStats, ChainSignatureStats, DailyBlockStats } from "../analytics";
-import type { IWriteDb } from "../interfaces";
+import type { AlertStateChange, IWriteDb } from "../interfaces";
 import type { Alert, Block, NotificationOutbox, ValidatorInactivity } from "../tables";
 import type { RWDB } from "./rw_db";
 
@@ -54,6 +54,13 @@ export class ChainScopedDb implements IWriteDb {
 
   public enqueueNotifications(items: NotificationOutbox[]): Promise<Result<void, Error>> {
     return this.db.enqueueNotifications(items);
+  }
+
+  public applyAlertEvent(
+    change: AlertStateChange,
+    notifications: NotificationOutbox[],
+  ): Promise<Result<void, Error>> {
+    return this.db.applyAlertEvent(change, notifications);
   }
 
   public getPendingNotifications(limit: number): Promise<Result<NotificationOutbox[], Error>> {

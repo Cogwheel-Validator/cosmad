@@ -8,36 +8,44 @@ import { withTransaction } from "../transaction";
 
 const toTs = (date: Date) => new DuckDBTimestampValue(BigInt(date.getTime()) * 1000n);
 
+const INSERT_NOTIFICATION_SQL = `
+  INSERT INTO notification_outbox
+    (id, chain_id, alert_id, notifier, kind, payload, failed_rounds, next_attempt_at,
+     created_at, delivered_at, last_error)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+
+/** Inserts outbox rows one by one, throwing on error. Run it inside a transaction. */
+export async function runInsertNotifications(
+  conn: DuckDBConnection,
+  items: NotificationOutbox[],
+): Promise<void> {
+  for (const item of items) {
+    const row = outboxToRow(item);
+    await conn.run(INSERT_NOTIFICATION_SQL, [
+      row.id,
+      row.chainId,
+      row.alertId,
+      row.notifier,
+      row.kind,
+      row.payload,
+      row.failedRounds,
+      row.nextAttemptAt,
+      row.createdAt,
+      row.deliveredAt,
+      row.lastError,
+    ]);
+  }
+}
+
+/** Inserts outbox rows atomically. `conn` must be reserved for transactions (see withTransaction). */
 export async function enqueueNotifications(
   conn: DuckDBConnection,
   log: Logger,
   items: NotificationOutbox[],
 ): Promise<Result<void, Error>> {
   if (items.length === 0) return { ok: true, value: undefined };
-  const sql = `
-    INSERT INTO notification_outbox
-      (id, chain_id, alert_id, notifier, kind, payload, failed_rounds, next_attempt_at,
-       created_at, delivered_at, last_error)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
   try {
-    await withTransaction(conn, async () => {
-      for (const item of items) {
-        const row = outboxToRow(item);
-        await conn.run(sql, [
-          row.id,
-          row.chainId,
-          row.alertId,
-          row.notifier,
-          row.kind,
-          row.payload,
-          row.failedRounds,
-          row.nextAttemptAt,
-          row.createdAt,
-          row.deliveredAt,
-          row.lastError,
-        ]);
-      }
-    });
+    await withTransaction(conn, () => runInsertNotifications(conn, items));
     return { ok: true, value: undefined };
   } catch (error) {
     log.error("Error enqueueing %d notifications: %s", items.length, error);
@@ -45,7 +53,11 @@ export async function enqueueNotifications(
   }
 }
 
-/** Undelivered notifications of a chain, oldest first. */
+/**
+ * Undelivered notifications of a chain, oldest first, at most `limit` per notifier. The limit is
+ * per notifier so a notifier that has been failing for a long time (and built up a backlog) can
+ * never crowd the other notifiers' rows out of the batch.
+ */
 export async function getPendingNotifications(
   conn: DuckDBConnection,
   log: Logger,
@@ -57,8 +69,8 @@ export async function getPendingNotifications(
            created_at, delivered_at, last_error
     FROM notification_outbox
     WHERE chain_id = ? AND delivered_at IS NULL
-    ORDER BY created_at ASC, id ASC
-    LIMIT ?`;
+    QUALIFY row_number() OVER (PARTITION BY notifier ORDER BY created_at ASC, id ASC) <= ?
+    ORDER BY created_at ASC, id ASC`;
   try {
     const result = await conn.runAndReadAll(sql, [chainId, limit]);
     return { ok: true, value: result.getRowObjects().map(rowToOutbox) };
