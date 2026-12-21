@@ -15,6 +15,10 @@ const PercentageMissAlert = type({
   // Repeat the alert if not resolved, default false.
   // The repeat in this case will happen every time by increasing the threshold by 50%
   repeat: "boolean",
+  // Minimum number of (active-set) blocks the window must hold before the ratio is evaluated, so
+  // a fresh start or a long gap doesn't alert on a tiny sample (1 miss out of 2 blocks = 50%).
+  // Default 100, capped at the signing window size.
+  "minWindowBlocks?": "number.integer > 0",
 });
 
 // Part of the ChainConfig. Used to declare configuration how and when to raise the alert.

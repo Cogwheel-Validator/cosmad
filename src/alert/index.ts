@@ -23,6 +23,9 @@ export interface ChainTip {
 /** Default of AlertConfig.endpointDownAlertAfter (seconds). */
 const DEFAULT_ENDPOINT_DOWN_ALERT_AFTER = 180;
 
+/** Default of percentageMissedBlocksAlert.minWindowBlocks. */
+export const DEFAULT_MIN_WINDOW_BLOCKS = 100;
+
 export class AlertEvaluator {
   /**
    * When each endpoint (keyed as in evaluateEndpoints) was first seen unhealthy in its current
@@ -31,9 +34,14 @@ export class AlertEvaluator {
    */
   private endpointDownSince = new Map<string, number>();
 
+  /**
+   * @param signingWindowSize the resolved signing window (blocks), if known. Caps
+   *    percentageMissedBlocksAlert.minWindowBlocks: the window can never hold more blocks than this.
+   */
   constructor(
     private chainId: string,
     private cfg: AlertConfigType,
+    private signingWindowSize?: number,
   ) {}
 
   /** evaluate is a function that sets in motion 4 checks.
@@ -127,17 +135,31 @@ export class AlertEvaluator {
     if (!consecutiveMissAlert.enabled) return [];
 
     const existing = openByType.get("consecutive_miss");
+    // Count the miss streak backwards from the newest stored block. It is only known for sure
+    // once it ends at a signed (or not-in-active-set) block, or reaches the threshold. Running into
+    // a missing height or the start of the data first means part of the streak isn't stored
+    // (failed ingestion, allowBlockGaps, fresh start). Then the state is left as it is: missing
+    // rows must not read as "not missed" and close an open alert.
     let missed = 0;
+    let known = false;
+    let expectedHeight = recentBlocks[recentBlocks.length - 1]?.height;
     for (let i = recentBlocks.length - 1; i >= 0; i--) {
-      if (!recentBlocks[i]?.signed) missed++;
-      else break;
+      const block = recentBlocks[i];
+      if (block == null || block.height !== expectedHeight) break; // gap in the stored data
+      if (block.signed) {
+        known = true;
+        break;
+      }
+      missed++;
+      expectedHeight = block.height - 1n;
     }
+    if (missed >= consecutiveMissAlert.threshold) known = true;
+    if (!known) return [];
     const context: AlertContext = {
       ...blockContext(recentBlocks[recentBlocks.length - 1]),
       consecutiveMissed: missed,
       threshold: consecutiveMissAlert.threshold,
     };
-
     const breached = missed >= consecutiveMissAlert.threshold;
     if (breached && existing == null) {
       return [
@@ -179,7 +201,17 @@ export class AlertEvaluator {
     openByType: Map<string, Alert>,
   ): AlertEvent[] {
     const { percentageMissedBlocksAlert } = this.cfg;
-    if (!percentageMissedBlocksAlert.enabled || windowStats.total === 0) return [];
+    if (!percentageMissedBlocksAlert.enabled) return [];
+    // A ratio over a handful of blocks (fresh start, after a long gap) means nothing: 1 miss out
+    // of 2 blocks is 50%. Leave the state as it is until the window holds enough blocks.
+    const minBlocks = Math.max(
+      1,
+      Math.min(
+        percentageMissedBlocksAlert.minWindowBlocks ?? DEFAULT_MIN_WINDOW_BLOCKS,
+        this.signingWindowSize ?? Number.POSITIVE_INFINITY,
+      ),
+    );
+    if (windowStats.total < minBlocks) return [];
 
     const existing = openByType.get("percentage_miss");
     const ratio = (windowStats.missed / windowStats.total) * 100;

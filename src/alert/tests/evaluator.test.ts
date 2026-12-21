@@ -21,6 +21,15 @@ function block(height: number, signed: number, time = new Date()): Block {
   });
 }
 
+function openAlert(alertType: string): Alert {
+  return new Alert({
+    alertId: `open-${alertType}`,
+    chainId: CHAIN_ID,
+    alertType,
+    openedAt: new Date(Date.now() - 60_000),
+  });
+}
+
 function baseConfig() {
   return {
     alertIfInactive: false,
@@ -56,6 +65,34 @@ describe("AlertEvaluator.checkPercentageMiss via evaluate()", () => {
 
     const events = evaluator.evaluate([block(1, 1)], 3, windowStats, [], undefined, freshTip);
     expect(events).toHaveLength(0);
+  });
+
+  test("a window below minWindowBlocks (fresh start) neither opens nor closes", () => {
+    const evaluator = new AlertEvaluator(CHAIN_ID, baseConfig());
+    // 1 missed out of 2 = 50%, but far below the default 100-block minimum.
+    expect(
+      evaluator.evaluate([block(1, 0)], 3, new BlockWindowStats(2, 1), [], undefined, freshTip),
+    ).toHaveLength(0);
+    const open = openAlert("percentage_miss");
+    expect(
+      evaluator.evaluate([block(1, 1)], 3, new BlockWindowStats(2, 0), [open], undefined, freshTip),
+    ).toHaveLength(0);
+  });
+
+  test("minWindowBlocks is configurable and capped at the signing window size", () => {
+    const cfg = baseConfig();
+    const custom = new AlertEvaluator(CHAIN_ID, {
+      ...cfg,
+      percentageMissedBlocksAlert: { ...cfg.percentageMissedBlocksAlert, minWindowBlocks: 10 },
+    });
+    expect(
+      custom.evaluate([block(1, 0)], 3, new BlockWindowStats(10, 5), [], undefined, freshTip),
+    ).toHaveLength(1);
+    // Signing window of 50 blocks: the default 100 minimum could never be reached, cap to 50.
+    const smallWindow = new AlertEvaluator(CHAIN_ID, cfg, 50);
+    expect(
+      smallWindow.evaluate([block(1, 0)], 3, new BlockWindowStats(50, 10), [], undefined, freshTip),
+    ).toHaveLength(1);
   });
 
   test("total = 0 (no eligible blocks) never breaches", () => {
@@ -116,6 +153,48 @@ describe("AlertEvaluator.checkConsecutiveMiss via evaluate()", () => {
     const events = evaluator.evaluate(tailBlocks, 3, windowStats, [], undefined, freshTip);
     expect(events).toHaveLength(1);
     expect(events[0]?.alert.alertType).toBe("consecutive_miss");
+  });
+});
+
+describe("AlertEvaluator.checkConsecutiveMiss with incomplete data", () => {
+  const cfg = {
+    ...baseConfig(),
+    percentageMissedBlocksAlert: { enabled: false, threshold: 10, repeat: false },
+    consecutiveMissAlert: { enabled: true, threshold: 3, repeat: false, repeatInterval: 0 },
+  };
+  const evaluate = (tail: Block[], open: Alert[] = []) =>
+    new AlertEvaluator(CHAIN_ID, cfg).evaluate(
+      tail,
+      3,
+      new BlockWindowStats(0, 0),
+      open,
+      undefined,
+      freshTip,
+    );
+
+  test("an empty tail (blocks not stored) does not close an open alert", () => {
+    expect(evaluate([], [openAlert("consecutive_miss")])).toHaveLength(0);
+  });
+
+  test("a streak cut short by a missing height leaves the state as it is", () => {
+    // 10 and 11 missed, 9 not stored: the streak may be 3+ long, or not.
+    expect(
+      evaluate([block(8, 0), block(10, 0), block(11, 0)], [openAlert("consecutive_miss")]),
+    ).toHaveLength(0);
+    expect(evaluate([block(8, 0), block(10, 0), block(11, 0)])).toHaveLength(0);
+  });
+
+  test("a signed block ends the streak and closes the alert, even with gaps further back", () => {
+    const events = evaluate(
+      [block(8, 0), block(10, 0), block(11, 1)],
+      [openAlert("consecutive_miss")],
+    );
+    expect(events.map((e) => e.kind)).toEqual(["close"]);
+  });
+
+  test("threshold misses in a row open the alert", () => {
+    const events = evaluate([block(9, 0), block(10, 0), block(11, 0)]);
+    expect(events.map((e) => e.kind)).toEqual(["open"]);
   });
 });
 
